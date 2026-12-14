@@ -1,39 +1,35 @@
-# FTV Journey Studio V1.66 - Vibe Host runtime fix
+# FTV Journey Studio V1.68 - PostgreSQL storage
 
-## What changed
-- The original ZIP stored all six files with Unix mode 0600. The Dockerfile copied them as root but ran Python as UID/GID 10001. This reproduces the permission error under that UID.
-- Code now lives in `/opt/ftv` (0755 directory, 0644 files) with a fixed absolute startup command. Existing default SQLite storage stays at `/app/data/ftv-messages.sqlite3`.
-- The runtime user remains 10001:10001. The image checks code readability, Python syntax and default data-directory write access during build, after switching to that user. The Docker health check requests `/health` on the configured port.
-- No modifications to the uploaded HTML, Python application/authentication or PNG assets. No database included. No Docker Compose. `.dockerignore` keeps unrelated files and secrets out of the build context.
+## Important: preserve existing data first
+This release changes the live storage engine from SQLite to PostgreSQL. Merely linking a database in the Vibe Host panel did not connect V1.67, which used SQLite at FTV_DB (default /app/data/ftv-messages.sqlite3). A new container may not retain that file.
 
-## Environment variables
-| Name | Value / meaning |
+Disable automatic production deployment until recovery, migration and staging checks are complete. Ask Vibe Host support to retain old containers, volumes and snapshots and export a consistent SQLite backup, including WAL data. Also back up PostgreSQL. Do not upload backups, database passwords or .env files to the public GitHub repository. Do not mount an empty directory over a legacy database.
+
+## Environment variables (website panel, not the database panel)
+| Variable | Setting |
 |---|---|
-| FTV_ADMIN_PASSWORD | A private random password of 12-200 characters, required when initializing an empty accounts table. Does not reset an existing account. Never store in GitHub or this ZIP. |
-| PORT | 8080 by default. Use the port supplied by Vibe Host if different. |
-| FTV_DB | Existing absolute SQLite database path, e.g. `/app/data/ftv-messages.sqlite3`. Keep existing value unchanged if already configured. |
-| FTV_PUBLIC_ORIGIN | Public HTTPS origin (e.g. `https://journey.example.com`), no path or trailing slash; used for public share links and social metadata. |
+| DATABASE_URL | PostgreSQL internal connection URI, provided privately via Vibe Host. Required; no SQLite fallback. Rotate any password previously disclosed. |
+| FTV_ADMIN_PASSWORD | Private 12-200 character password. Required only for explicitly approved empty initialization. Existing account passwords are not reset. |
+| FTV_ALLOW_EMPTY_INIT | Leave unset by default. Set to 1 only if intentionally starting a new workspace AFTER recovery has been assessed. Remove after first successful initialization. |
+| FTV_PUBLIC_ORIGIN | Public HTTPS origin of the website, without a path. |
+| PORT | 8080 unless Vibe Host assigns a different port. |
 
-This version is Python + SQLite; do not create a new PostgreSQL database or set DATABASE_URL expecting it to work. Use one active writer/application instance per SQLite file; avoid concurrent deployment replicas sharing the same writable volume unless the platform guarantees safe SQLite storage and orchestration. SQLite WAL requires filesystem locking and shared-memory support.
+The app creates an isolated ftv schema in the specified PostgreSQL database. The database user must have permission to create that schema and to read/write its tables. FTV_DB is no longer used for live storage. No credentials belong in HTML, Dockerfile, GitHub or logs. Keep external database access disabled where possible.
 
-## Safe deployment
-1. Back up the existing persistent SQLite database using a consistent SQLite backup; do not copy a live WAL database file alone. Also retain the original configuration and volume mapping. Do not remove the old volume.
-2. In Vibe Host choose this ZIP (Dockerfile at archive root) or the reviewed GitHub branch. Do not switch the production branch before approval.
-3. Keep the existing persistent storage mount and FTV_DB. Mount the data directory at `/app/data` for the default path, not at `/opt/ftv`. If FTV_DB was previously customized, keep that exact path and ensure its parent directory and SQLite sidecar files are writable by UID/GID 10001. Do not create a new empty database by accident.
-4. Make sure the volume is persistent between deploys. A directory created in the image alone is not persistent. An existing mounted volume overrides image permissions; Vibe Host support may need to assign appropriate ownership/access to UID/GID 10001. Never apply chmod 777 or run the app as root to bypass this.
-5. Set/retain the variables above. Use the Dockerfile CMD (`python /opt/ftv/server.py`); remove an obsolete custom startup command pointing at `/app/server.py`. Health check path `/health`, port as configured.
-6. Deploy first on a test instance with a separate test database. Do not attach the production SQLite volume to the test instance. Verify GET /health returns HTTP 200 and {"ok": true}, sign in and create a test record. Restart and confirm data persists.
-7. Review/approve before production deployment. On production, verify existing data and account access after deployment; keep backups for rollback. If Permission denied persists, ask Mắt Bão to verify actual runtime UID/GID, volume mount paths, directory traversal and file permissions.
+## Restore / migration (before first production startup)
+1. Arrange an offline consistent SQLite backup from the last working deployment. Keep the original safe and obtain a fresh backup of any other surviving data. If multiple copies contain different changes, have an operator reconcile them before importing.
+2. Stop application writes during migration. Use a trusted environment with Python 3.12, the same internal database access as Vibe Host, and the backup mounted read-only. Install requirements.txt. Set DATABASE_URL securely through its environment (never paste into shared shell history or the repository).
+3. Read-only source validation: python migrate_sqlite.py /path/to/backup.sqlite3
+4. Import into an EMPTY destination ftv schema: python migrate_sqlite.py /path/to/backup.sqlite3 --apply
+5. Review the printed per-table counts against the source; verify representative bookings, products, supplier data, account logins, share links and messages. Sessions are deliberately not imported, so staff must sign in again. The script preserves IDs, password hashes, workspace revisions, snapshots and message history. It checks SQLite integrity and refuses to overwrite a nonempty target. The import is transactional; no automatic merge or destructive reset is provided.
+6. If no SQLite backup can be recovered, do not claim old data was restored. Only with the owner's approval set FTV_ALLOW_EMPTY_INIT=1 for a new workspace or arrange a reviewed import of any surviving JSON backup. The existing app's workspace JSON import replaces workspace content and is not a full account/message restore.
 
-## Validation status
-- Reproduced original 0600 read failure as UID/GID 10001 on Linux.
-- Tested fixed source permissions and ran the Python app with UID/GID 10001 (Python 3.13.5, not Docker).
-- HTTP health GET/HEAD, HTML, favicon, social image, unauthenticated API rejection, admin login, workspace read, calendar-note write, product and itinerary write: passed on disposable SQLite.
-- Restart with another bootstrap password: original account and test data retained. SQLite file mode 0600 and UID/GID 10001. Invalid short password rejected. Unwritable data directory failed with diagnostic.
-- Docker daemon and Podman are unavailable here; actual Python 3.12 image build/run and Vibe Host runtime/mount are not verified. Browser navigation to the local server was blocked by this environment; the standalone HTML preview is unchanged but not an end-to-end browser test. No production deployment or database operation performed.
+## Deploy
+Use the single Dockerfile; no Compose. Code remains under /opt/ftv, running as UID/GID 10001 with source files 0644. Startup command: python /opt/ftv/server.py. Health Check: /health, container port from PORT (default 8080). A successful GET returns {"ok":true,"database":"postgresql","connected":true}; failure returns HTTP 503. Health checks do not expose credentials. Do not attach the live SQLite volume to a disposable staging instance.
 
-## V1.67 - Notifications shared itinerary viewer
-- Added View itinerary to each conversation header and message in the staff inbox. The modal uses the immutable shared snapshot associated with the conversation token, not the current workspace itinerary.
-- The existing authenticated `/api/admin/{token}` response now includes the client-safe shared itinerary and timestamp. The existing Notifications permission is required; guest API behavior and stored data are unchanged. No migration or new environment variables required.
-- No sample conversations are present in the deployment ZIP. The separate standalone preview contains two illustrative conversations.
-- Keep the existing SQLite database, persistent volume and environment variables. Deploy to staging and verify old conversations before updating production.
+First deploy to staging with a separate test database. Verify account access, saved records, message snapshots, API permissions, stale revision conflicts, and data surviving restart/redeploy. Then migrate the production backup and deploy with the production DATABASE_URL. Keep old backups. Once verified, enable automatic GitHub deployment if desired. A rollback to V1.67 would use SQLite, not the new PostgreSQL records; do not roll back blindly or operate both engines as competing sources of truth.
+
+## Testing
+Run python -m py_compile server.py auth.py database.py migrate_sqlite.py tests/test_postgres.py. For integration tests, install requirements.txt and set FTV_TEST_DATABASE_URL to a fresh disposable PostgreSQL database named ftv_test*. Run python tests/test_postgres.py. It refuses an existing FTV schema or a database without that prefix. Never point tests at company data. GitHub Actions uses a disposable PostgreSQL 16 service, not production credentials.
+
+Local preparation validated Python syntax and packaging; actual PostgreSQL and Docker runtime are not available in the preparation environment. Integration tests must pass before production rollout. The frontend is unchanged from V1.67; Notifications still opens the exact shared itinerary snapshot.
