@@ -159,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
                 if which:
                     rows=c.execute('SELECT * FROM messages WHERE token=? ORDER BY id',(token,)).fetchall(); self.js(200,{'messages':[msg(r) for r in rows]})
                 elif role=='guest':self.js(200,{'itinerary':json.loads(s['snapshot'])})
-                else:self.js(200,{'title':s['title'],'code':s['code'],'client':s['client']})
+                else:self.js(200,{'title':s['title'],'code':s['code'],'client':s['client'],'itinerary':json.loads(s['snapshot']),'sharedAt':stamp(s['created'])})
             return
         self.js(404,{'error':'Not found.'})
     def do_POST(self):

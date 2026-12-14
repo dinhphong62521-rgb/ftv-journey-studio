@@ -92,8 +92,9 @@ def valid_section(k,v):
         if not isinstance(suppliers,list) or len(suppliers)>2000:raise ValueError('Invalid supplier directory.')
         ids=set(); names=set()
         for item in suppliers:
-            if not isinstance(item,dict) or set(item)-{'defaultGuide'}!={'id','name','category','status','contact','phone','email'}:raise ValueError('Invalid supplier record.')
+            if not isinstance(item,dict) or set(item)-{'defaultGuide','deletedFrom'}!={'id','name','category','status','contact','phone','email'}:raise ValueError('Invalid supplier record.')
             if not all(isinstance(item[x],str) for x in item if x!='defaultGuide'):raise ValueError('Invalid supplier record.')
+            if 'deletedFrom' in item and (item['deletedFrom'] not in ('Active','Inactive','Default') or item['status']!='Inactive' or (item['deletedFrom']=='Default' and item['category']!='Guide')):raise ValueError('Invalid deleted supplier.')
             flag=item.get('defaultGuide',False)
             if not isinstance(flag,bool) or (flag and (item['category']!='Guide' or item['status']!='Active')):raise ValueError('Invalid default guide.')
             if not item['id'] or len(item['id'])>120 or not item['name'].strip() or len(item['name'])>160 or item['category'] not in categories or item['status'] not in ('Active','Inactive') or any(len(item[x])>160 for x in ('contact','phone','email')):raise ValueError('Invalid supplier details.')
@@ -185,6 +186,16 @@ def post(handler,c,p,b):
         if 'settings' in changes or 'trips' in changes:
             def section(key):
                 return changes[key] if key in changes else json.loads(c.execute('SELECT value FROM workspace WHERE section=?',(key,)).fetchone()[0])
+            previous=json.loads(c.execute("SELECT value FROM workspace WHERE section='settings'").fetchone()[0])
+            removed={s['id'] for s in previous.get('suppliers',[])}-{s['id'] for s in section('settings').get('suppliers',[])}
+            if removed:
+                def linked(trip):
+                    for line in (trip.get('supplierBooking') or {}).get('lines',[]):
+                        for a in line.get('assignments',[line]):
+                            if a.get('supplierId') in removed:return True
+                for trip in section('trips'):
+                    if linked(trip) or any(linked(r.get('snapshot') or {}) for r in trip.get('revisionHistory',[])):
+                        raise ValueError('Supplier in use. Keep it in Deleted to preserve booking history.')
             available={l['id'] for l in section('settings').get('logos',[])}
             if any(t.get('logoId') and t['logoId'] not in available for t in section('trips')):raise ValueError('Logo in use or missing. Refresh the workspace and try again.')
         for k,v in changes.items():c.execute('UPDATE workspace SET value=?,revision=revision+1 WHERE section=?',(json.dumps(v,ensure_ascii=False,separators=(',',':')),k))
