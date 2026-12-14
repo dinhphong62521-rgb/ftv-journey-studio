@@ -1,37 +1,26 @@
 #!/usr/bin/env python3
 """FTV prototype messaging service. Use a TLS reverse proxy for public deployment."""
-import base64, binascii, datetime, hashlib, hmac, json, os, re, secrets, sqlite3, time
+import base64, binascii, datetime, hashlib, hmac, json, os, re, secrets, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 import auth
+import database as db
 from html import escape as html_escape
 
 ROOT = Path(__file__).resolve().parent
-DB = Path(os.environ.get('FTV_DB') or '/app/data/ftv-messages.sqlite3')
 USER = 'admin'
 LOCAL_BOOTSTRAP = LOCAL_SESSION = False
 PASSWORD = os.environ.get('FTV_ADMIN_PASSWORD','')
 MAX_BODY = 32 * 1024 * 1024
 TOKEN = r'[A-Za-z0-9_-]{43}'
 
-def connect():
-    c = sqlite3.connect(DB, timeout=15)
-    c.row_factory = sqlite3.Row
-    return c
+connect = db.connect
 
 def init():
-    DB.parent.mkdir(parents=True, exist_ok=True)
     with connect() as c:
-        c.executescript('''PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS shares (token TEXT PRIMARY KEY, snapshot TEXT NOT NULL, title TEXT NOT NULL, code TEXT NOT NULL, client TEXT NOT NULL, created INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL, sender TEXT NOT NULL CHECK(sender IN ('guest','admin')), body TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS msg_token ON messages(token,id);
-        CREATE TABLE IF NOT EXISTS share_reuse (account_id INTEGER NOT NULL, digest TEXT NOT NULL, token TEXT NOT NULL REFERENCES shares(token), PRIMARY KEY(account_id,digest));
-        ''')
+        db.create_schema(c)
         auth.auth_init(c,USER,PASSWORD,LOCAL_BOOTSTRAP)
-    try: DB.chmod(0o600)
-    except OSError: pass
 
 def now(): return int(time.time())
 def stamp(t): return datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat()
@@ -66,7 +55,7 @@ def clean_snapshot(v):
     return out
 
 class Handler(BaseHTTPRequestHandler):
-    server_version='FTV/1.25'
+    server_version='FTV/1.68'
     def log_message(self, fmt, *args):
         # Do not log URLs containing private share tokens.
         print(f'{self.client_address[0]} {self.command} request', flush=True)
@@ -116,53 +105,61 @@ class Handler(BaseHTTPRequestHandler):
             page=page.replace('content="/social-image.png"','content="'+url+'"')
         self.send_bytes(200,page.encode('utf-8'),'text/html; charset=utf-8')
     def do_HEAD(self):
-        self.send_response(200 if urlsplit(self.path).path in ('/','/health') else 404)
+        p=urlsplit(self.path).path
+        self.send_response((200 if db.healthy() else 503) if p=='/health' else (200 if p=='/' else 404))
         self.end_headers()
     def do_GET(self):
+        try: self._get()
+        except db.DB_ERRORS: self.js(503,{'error':'Database unavailable.'})
+    def _get(self):
         p=urlsplit(self.path).path
         if p in ('/favicon.png','/social-image.png','/favicon.ico'):
             name='favicon.png' if p=='/favicon.ico' else p.lstrip('/')
             self.send_bytes(200,(ROOT/name).read_bytes(),'image/png')
             return
-        if p=='/health':self.js(200,{'ok':True});return
+        if p=='/health':
+            ok=db.healthy();self.js(200 if ok else 503,{'ok':ok,'database':'postgresql','connected':ok});return
         if p in ('/','/FTV-Journey-Studio.html'):
             self.html()
             return
         if re.fullmatch('/guest/'+TOKEN,p):
             token=p.rsplit('/',1)[1]
-            with connect() as c: exists=c.execute('SELECT 1 FROM shares WHERE token=?',(token,)).fetchone()
+            with connect() as c: exists=c.execute('SELECT 1 FROM shares WHERE token=%s',(token,)).fetchone()
             if exists:self.html()
             else:self.js(404,{'error':'Itinerary link not found.'})
             return
         with connect() as c:
             if auth.get(self,c,p):return
         if p=='/api/admin/status':
-            if self.admin(False,'notifications'):self.js(200,{'messaging':True,'version':'1.25'})
+            if self.admin(False,'notifications'):self.js(200,{'messaging':True,'version':'1.68'})
             return
         if p=='/api/admin/threads':
             if not self.admin(False,'notifications'):return
             try: after=max(0,min(2**63-1,int(parse_qs(urlsplit(self.path).query).get('after',['0'])[0])))
             except (ValueError,TypeError): self.js(400,{'error':'Invalid message cursor.'});return
             with connect() as c:
-                rows=c.execute('''SELECT s.token,s.title,s.code,s.client,MAX(m.created) AS latest, MAX(m.id) AS lastId, MAX(CASE WHEN m.sender='guest' THEN m.id ELSE 0 END) AS lastGuestId,SUM(CASE WHEN m.sender='guest' AND m.seen=0 THEN 1 ELSE 0 END) AS unread, SUM(CASE WHEN m.sender='guest' AND m.seen=0 AND m.id>? THEN 1 ELSE 0 END) AS newUnread,
-                    (SELECT body FROM messages WHERE token=s.token ORDER BY id DESC LIMIT 1) AS lastBody,
-                    (SELECT sender FROM messages WHERE token=s.token ORDER BY id DESC LIMIT 1) AS lastSender
-                    FROM shares s JOIN messages m ON m.token=s.token GROUP BY s.token ORDER BY lastId DESC''',(after,)).fetchall()
+                rows=c.execute('''SELECT s.token,s.title,s.code,s.client,MAX(m.created) AS latest, MAX(m.id) AS "lastId", MAX(CASE WHEN m.sender='guest' THEN m.id ELSE 0 END) AS "lastGuestId",SUM(CASE WHEN m.sender='guest' AND m.seen=0 THEN 1 ELSE 0 END) AS unread, SUM(CASE WHEN m.sender='guest' AND m.seen=0 AND m.id>%s THEN 1 ELSE 0 END) AS "newUnread",
+                    (SELECT body FROM messages WHERE token=s.token ORDER BY id DESC LIMIT 1) AS "lastBody",
+                    (SELECT sender FROM messages WHERE token=s.token ORDER BY id DESC LIMIT 1) AS "lastSender"
+                    FROM shares s JOIN messages m ON m.token=s.token GROUP BY s.token ORDER BY "lastId" DESC''',(after,)).fetchall()
             self.js(200,{'threads':[dict(r)|{'latest':stamp(r['latest'])} for r in rows]});return
         g=re.fullmatch(r'/api/(guest|admin)/('+TOKEN+r')(/messages)?',p)
         if g:
             role,token,which=g.groups()
             if role=='admin' and not self.admin(False,'notifications'):return
             with connect() as c:
-                s=c.execute('SELECT * FROM shares WHERE token=?',(token,)).fetchone()
+                s=c.execute('SELECT * FROM shares WHERE token=%s',(token,)).fetchone()
                 if not s:self.js(404,{'error':'Itinerary not found.'});return
                 if which:
-                    rows=c.execute('SELECT * FROM messages WHERE token=? ORDER BY id',(token,)).fetchall(); self.js(200,{'messages':[msg(r) for r in rows]})
+                    rows=c.execute('SELECT * FROM messages WHERE token=%s ORDER BY id',(token,)).fetchall(); self.js(200,{'messages':[msg(r) for r in rows]})
                 elif role=='guest':self.js(200,{'itinerary':json.loads(s['snapshot'])})
                 else:self.js(200,{'title':s['title'],'code':s['code'],'client':s['client'],'itinerary':json.loads(s['snapshot']),'sharedAt':stamp(s['created'])})
             return
         self.js(404,{'error':'Not found.'})
     def do_POST(self):
+        try: self._post()
+        except db.DB_ERRORS: self.js(503,{'error':'Database unavailable.'})
+    def _post(self):
         p=urlsplit(self.path).path
         if p.startswith('/api/admin/') and not self.admin(False,'create' if p=='/api/admin/share' else 'notifications'):return
         try:
@@ -170,12 +167,13 @@ class Handler(BaseHTTPRequestHandler):
             if p=='/api/auth/local-session':
                 if not self.local_session_allowed(): self.js(403,{'error':'Sign in required.'}); return
                 with connect() as c:
-                    r=c.execute("SELECT * FROM accounts WHERE role='Administrator' AND active=1 AND username=?",(auth.norm_user(USER),)).fetchone()
+                    db.lock(c)
+                    r=c.execute("SELECT * FROM accounts WHERE role='Administrator' AND active=1 AND username=%s",(auth.norm_user(USER),)).fetchone()
                     if not r: self.js(403,{'error':'Sign in required.'}); return
                     token=secrets.token_urlsafe(32); created=now()
-                    c.execute('DELETE FROM sessions WHERE expires<=?',(created,))
-                    c.execute('DELETE FROM sessions WHERE token_hash=?',(auth.token_hash(auth.cookie_token(self)),))
-                    c.execute('INSERT INTO sessions VALUES(?,?,?)',(auth.token_hash(token),r['id'],created+auth.TTL));c.commit()
+                    c.execute('DELETE FROM sessions WHERE expires<=%s',(created,))
+                    c.execute('DELETE FROM sessions WHERE token_hash=%s',(auth.token_hash(auth.cookie_token(self)),))
+                    c.execute('INSERT INTO sessions VALUES(%s,%s,%s)',(auth.token_hash(token),r['id'],created+auth.TTL));c.commit()
                     self.send_bytes(200,json.dumps({'user':auth.public_account(r)}).encode(),extra={'Set-Cookie':auth.session_cookie(token,False)});return
             with connect() as c:
                 if auth.post(self,c,p,body):return
@@ -183,16 +181,16 @@ class Handler(BaseHTTPRequestHandler):
                 snap=clean_snapshot(body.get('itinerary')); payload=json.dumps(snap,ensure_ascii=False,sort_keys=True,separators=(',',':'))
                 digest=hashlib.sha256(payload.encode('utf-8')).hexdigest()
                 with connect() as c:
-                    c.execute('BEGIN IMMEDIATE')
+                    db.lock(c)
                     user=auth.current_user(c,self)
                     if not user or not auth.allowed(user,'create'):
                         self.js(403,{'error':'Permission denied.'});return
-                    existing=c.execute('SELECT s.token FROM share_reuse r JOIN shares s ON s.token=r.token WHERE r.account_id=? AND r.digest=?',(user['id'],digest)).fetchone()
+                    existing=c.execute('SELECT s.token FROM share_reuse r JOIN shares s ON s.token=r.token WHERE r.account_id=%s AND r.digest=%s',(user['id'],digest)).fetchone()
                     if existing: token=existing['token']
                     else:
                         token=secrets.token_urlsafe(32)
-                        c.execute('INSERT INTO shares VALUES(?,?,?,?,?,?)',(token,payload,snap['title'],snap['code'],snap['client'],now()))
-                        c.execute('INSERT OR REPLACE INTO share_reuse VALUES(?,?,?)',(user['id'],digest,token))
+                        c.execute('INSERT INTO shares VALUES(%s,%s,%s,%s,%s,%s)',(token,payload,snap['title'],snap['code'],snap['client'],now()))
+                        c.execute('INSERT INTO share_reuse VALUES(%s,%s,%s) ON CONFLICT(account_id,digest) DO UPDATE SET token=EXCLUDED.token',(user['id'],digest,token))
                     c.commit()
                 path='/guest/'+token
                 origin=os.environ.get('FTV_PUBLIC_ORIGIN','').rstrip('/'); parsed=urlsplit(origin)
@@ -203,25 +201,32 @@ class Handler(BaseHTTPRequestHandler):
             role,token,action=g.groups()
             if action=='read' and role!='admin':self.js(403,{'error':'Not allowed.'});return
             with connect() as c:
-                c.execute('BEGIN IMMEDIATE')
-                if not c.execute('SELECT 1 FROM shares WHERE token=?',(token,)).fetchone():self.js(404,{'error':'Itinerary not found.'});return
+                db.lock(c)
+                if role=='admin' and not auth.allowed(auth.current_user(c,self),'notifications'):
+                    self.js(403,{'error':'Permission denied.'});return
+                if not c.execute('SELECT 1 FROM shares WHERE token=%s',(token,)).fetchone():self.js(404,{'error':'Itinerary not found.'});return
                 if action=='read':
-                    c.execute("UPDATE messages SET seen=1 WHERE token=? AND sender='guest' AND id<=?",(token,int(body.get('upTo',0))));c.commit();self.js(200,{'ok':True});return
+                    c.execute("UPDATE messages SET seen=1 WHERE token=%s AND sender='guest' AND id<=%s",(token,int(body.get('upTo',0))));c.commit();self.js(200,{'ok':True});return
                 text=body.get('body','');
                 if not isinstance(text,str) or not 1<=len(text.strip())<=4000:raise ValueError('Message must contain 1 to 4000 characters.')
-                if role=='guest' and c.execute("SELECT COUNT(*) FROM messages WHERE token=? AND sender='guest' AND created>=?",(token,now()-60)).fetchone()[0]>=10:
+                if role=='guest' and c.execute("SELECT COUNT(*) AS n FROM messages WHERE token=%s AND sender='guest' AND created>=%s",(token,now()-60)).fetchone()['n']>=10:
                     self.js(429,{'error':'Too many messages. Try again in a minute.'});return
-                cur=c.execute('INSERT INTO messages(token,sender,body,created,seen) VALUES(?,?,?,?,?)',(token,role,text.strip(),now(),int(role=='admin'))); row=c.execute('SELECT * FROM messages WHERE id=?',(cur.lastrowid,)).fetchone(); c.commit()
+                row=c.execute('INSERT INTO messages(token,sender,body,created,seen) VALUES(%s,%s,%s,%s,%s) RETURNING *',(token,role,text.strip(),now(),int(role=='admin'))).fetchone(); c.commit()
             self.js(201,{'message':msg(row)})
         except PermissionError as e:self.js(403,{'error':str(e)})
         except (ValueError,TypeError,AttributeError,OverflowError,KeyError) as e:self.js(400,{'error':str(e) or 'Invalid request.'})
+        except db.DB_ERRORS: self.js(503,{'error':'Database unavailable.'})
         except Exception:self.js(500,{'error':'Server could not save the request.'})
 
 if __name__=='__main__':
     try:
         init()
-    except (PermissionError,sqlite3.OperationalError) as e:
-        raise SystemExit(f'Cannot open {DB}. Check persistent folder and write access for UID 10001. {e}')
+    except db.ConfigurationError as e:
+        raise SystemExit(str(e)) from None
+    except db.DB_ERRORS as e:
+        raise SystemExit('PostgreSQL startup failed. Check DATABASE_URL, network, credentials and schema permissions. Error type: '+type(e).__name__) from None
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     host='0.0.0.0'; port=int(os.environ.get('PORT') or '8080')
     httpd=ThreadingHTTPServer((host,port),Handler)
     print(f'FTV Journey Studio listening on http://{host}:{port}. Public deployment requires HTTPS.',flush=True)
